@@ -1,199 +1,136 @@
 # GCP Billing Killswitch
 
-> "I woke up to a $47,000 Google Cloud bill. My API key had been scraped from a public repo."
+A Pub/Sub-triggered Python Cloud Function that can unlink billing from a Google Cloud project. It accepts Cloud Monitoring incidents for API request spikes and Cloud Billing budget notifications. One deployment can receive alerts for several projects on the same billing account.
 
-This happens every week. A leaked key, a misconfigured job, a runaway service — and by the time GCP's native billing alerts fire, the damage is already done. Standard budget alerts have **up to 24 hours of data latency**. In that window, a compromised Vertex AI or Maps API key can generate tens of thousands of dollars in charges.
-
-This tool cuts billing the moment an attack is detected — not the next day.
-
----
+Unlinking billing can interrupt services and affect resources. Alert delivery takes time, and charges already incurred still apply. Use a separate host project so the function can keep receiving alerts if billing is unlinked from a protected project.
 
 ## How it works
 
-Two independent layers with very different response times:
+| Source | What the function handles |
+|---|---|
+| Cloud Monitoring | An open incident carrying a project ID. The policy created by the script evaluates an API request rate using a five-minute alignment period by default. |
+| Cloud Billing | A message whose `costAmount` has reached `budgetAmount` and whose attributes include `billing.googleapis.com/ProjectId`. Verify that the budget notifications used in your deployment carry that attribute. |
 
-```
-Anomaly detected
-      │
-      ├─── Layer 1: Request spike (Cloud Monitoring)
-      │    Latency: ~5 minutes
-      │    Trigger: API call volume exceeds threshold in a 5-min window
-      │
-      └─── Layer 2: Budget threshold (Billing Alert)
-           Latency: ~24 hours
-           Trigger: monthly spend reaches $100 (configurable)
-                                   │
-                                   ▼
-                    Cloud Function (Python)
-                    reads project_id from Pub/Sub message
-                    calls cloudbilling.projects.updateBillingInfo("")
-                    → billing unlinked → services shut down
-```
-
-Either layer independently triggers the same Cloud Function, which immediately unlinks billing from the affected project. One deployment protects all your projects.
-
-> **What happens when it fires:** GCP begins shutting down billable services within minutes to hours. Free-tier resources stay up. To re-enable: go to `Billing > My projects` and re-link.
-
----
-
-## Features
-
-- **Dual-trigger** — spike detection (~5 min) + budget backstop (~24h)
-- **Multi-project** — one function, all projects; each alerts independently
-- **Simulation mode** — test the full pipeline without touching billing (`bash deploy.sh --simulate`)
-- **Dedicated SA** — minimal-permission service account, no manual IAM steps
-- **Single command** — one `bash deploy.sh` sets up everything end-to-end
-
----
+Both sources publish to the `billing-alerts` topic in the host project. The function reads the project ID from the message and calls the Cloud Billing API to unlink it. In simulation mode it logs the proposed change.
 
 ## Prerequisites
 
-- `gcloud` CLI authenticated as `Project Owner` or `Editor` on all protected projects
-- Python 3.11+
+- An authenticated `gcloud` CLI with permissions to enable APIs, deploy the function, configure Pub/Sub and Monitoring, and create budgets and IAM bindings. Project-level access alone does not grant permissions on a billing account.
+- A host project with billing enabled and protected projects that share the billing account specified in the script.
+- Control of publisher access to the alert topic. The function trusts the project ID in the message and uses the permissions of its service account.
 
----
+The script creates a dedicated service account and grants it
+`roles/billing.admin` on the billing account and
+`roles/billing.projectManager` on each protected project. The account-level
+grant can affect any project linked to that billing account. `PROJECTS`
+controls which alerts the script provisions, and the handler accepts the
+project ID from each message. Review the scope of the grants and restrict
+publisher access before enabling the billing action.
 
-## Setup
+## Setup and simulation
 
-### 1. Clone and configure
+Clone this repository. The examples below use disposable Google Cloud projects that you control. Obtain authorization for cloud resource creation and any resulting charges before running them.
 
 ```bash
-git clone https://github.com/phyrexia/gcp-billing-killswitch
+git clone https://github.com/QuantumCode-AI/gcp-billing-killswitch.git
 cd gcp-billing-killswitch
 ```
 
-Edit the variables at the top of `deploy.sh`:
+Before running [`deploy.sh`](deploy.sh), replace its `HOST_PROJECT`,
+`BILLING_ACCOUNT`, `BUDGET_AMOUNT` and `PROJECTS` values with your own
+sandbox configuration. Verify the active Google Cloud identity and use a
+dedicated CLI configuration because the script changes its active project.
+Use an alert topic dedicated to this sandbox.
 
-```bash
-HOST_PROJECT="your-host-project-id"       # Project where the function lives
-BILLING_ACCOUNT="XXXXXX-XXXXXX-XXXXXX"   # gcloud beta billing accounts list
-BUDGET_AMOUNT="100USD"                    # Per-project monthly hard cap
-
-PROJECTS=(                                # All projects to protect
-  "your-project-1"
-  "your-project-2"
-)
-```
-
-Find your billing account ID:
-```bash
-gcloud beta billing accounts list
-```
-
-Find projects linked to that billing account:
-```bash
-gcloud beta billing projects list --billing-account=YOUR_BILLING_ACCOUNT_ID
-```
-
-### 2. Test first (recommended)
-
-Deploy in dry-run mode — the function runs but logs `[SIMULATE]` instead of touching billing:
+**The setup command provisions resources, changes IAM and can incur charges
+in simulation mode.** The flag sets `SIMULATE_DEACTIVATION=true` on the
+function. When the handler would unlink billing, it logs the proposed action
+and returns before calling the Billing API. If your review must avoid cloud
+charges or IAM changes, review the code and deployment settings without
+running the setup command or publishing test messages.
 
 ```bash
 bash deploy.sh --simulate
 ```
 
-Trigger a fake alert to verify the pipeline end-to-end:
+After deploying to the sandbox, verify `SIMULATE_DEACTIVATION=true` on the
+function before sending any message. Inspect the topic, Monitoring policies
+and budgets. The script skips some existing
+resources and some failures can leave a partial configuration. Re-running it
+can create duplicate budgets.
+
+This example sends a synthetic budget notification to the sandbox topic.
+Replace the uppercase placeholders with the IDs of the sandbox host and a
+disposable protected project you own. The two amounts are message fields for
+the simulated notification.
 
 ```bash
 gcloud pubsub topics publish billing-alerts \
-  --project=YOUR_HOST_PROJECT \
+  --project=YOUR_SANDBOX_HOST_PROJECT \
   --message='{"costAmount":150,"budgetAmount":100,"budgetDisplayName":"test","currencyCode":"USD"}' \
-  --attribute="billing.googleapis.com/ProjectId=YOUR_PROJECT_ID"
+  --attribute='billing.googleapis.com/ProjectId=YOUR_SANDBOX_PROTECTED_PROJECT'
 
-# Check logs
-gcloud functions logs read kill-billing --region=us-central1 --limit=20
+gcloud functions logs read kill-billing \
+  --project=YOUR_SANDBOX_HOST_PROJECT --region=us-central1 --limit=20
 ```
 
-You should see `[SIMULATE] Would have disabled billing for ...`
+Look for `[SIMULATE] Would have disabled billing for ...` with the expected
+project ID. This verifies the injected message. Independently check that a
+notification emitted by each configured source reaches the function and
+resolves the intended project in simulation.
 
-### 3. Arm it
+## Switching an existing function between modes
+
+Running `bash deploy.sh` without arguments provisions the full setup with
+`SIMULATE_DEACTIVATION=false`. For an existing function, update its runtime
+environment variable with `gcloud functions deploy --update-env-vars`. This
+avoids re-running the script's IAM, topic, policy and budget setup. Updating
+the function can create a new build or revision and may incur charges.
+
+After authorization, the operator can enable live billing actions by
+deploying the already approved source for the existing function. Replace the
+placeholders with the authorized host project and the path to the exact
+approved source. Supply the source explicitly because omitting `--source`
+can upload the current directory when the function was initially deployed
+from a local path.
 
 ```bash
-bash deploy.sh
+gcloud functions deploy kill-billing \
+  --project=YOUR_AUTHORIZED_HOST_PROJECT --region=us-central1 \
+  --source=/path/to/approved/function-source \
+  --update-env-vars=SIMULATE_DEACTIVATION=false
 ```
 
-This sets up (idempotent — safe to re-run):
-1. Required APIs enabled
-2. Dedicated service account with minimal permissions
-3. Pub/Sub topic `billing-alerts`
-4. Cloud Function deployed (Gen2, Python 3.11)
-5. Cloud Monitoring spike alert per project (~5 min layer)
-6. Budget alert per project — $100/month cap (~24h layer)
+Before enabling, confirm both alert sources resolve the expected projects in
+simulation and review publisher access, service-account permissions and the
+recovery plan. Confirm that the deployment succeeded and check the active
+function configuration.
 
----
+To restore simulation, use the same function, host and approved source with
+`--update-env-vars=SIMULATE_DEACTIVATION=true`. After an incident, verify the
+active configuration shows `true` and address the incident before re-linking
+billing through **Billing → My projects**. Then check each affected service.
 
 ## Tuning the spike threshold
 
-The default of **500 requests in 5 minutes** suits idle or low-traffic projects. For projects with sustained API usage, raise it to avoid false positives:
+`SPIKE_WINDOW_SECONDS` sets the Monitoring alignment period and defaults to
+300 seconds. The policy uses `ALIGN_RATE`, so `SPIKE_THRESHOLD` applies to the
+per-series rate in requests per second. Tune it against observed rates.
+Existing policies are skipped by the script and need a policy update to take
+a changed threshold.
 
-```bash
-SPIKE_THRESHOLD=5000   # adjust in deploy.sh
-```
-
-You can also set different thresholds per project by editing the alerting policy JSON in the deploy loop.
-
----
-
-## Architecture
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│  Protected Projects                                          │
-│                                                              │
-│  ┌─────────────┐   ┌─────────────┐   ┌─────────────┐        │
-│  │  project-1  │   │  project-2  │   │  project-N  │        │
-│  │             │   │             │   │             │        │
-│  │ Budget +    │   │ Budget +    │   │ Budget +    │        │
-│  │ Monitoring  │   │ Monitoring  │   │ Monitoring  │        │
-│  └──────┬──────┘   └──────┬──────┘   └──────┬──────┘        │
-└─────────┼────────────────┼────────────────┼──────────────────┘
-          │                │                │
-          └────────────────┴────────────────┘
-                           │
-               Pub/Sub topic: billing-alerts
-               (hosted in HOST_PROJECT)
-                           │
-               ┌───────────▼───────────┐
-               │    Cloud Function     │
-               │    kill-billing       │
-               │                      │
-               │  reads project_id    │
-               │  from alert message  │
-               │  calls Billing API   │
-               └───────────────────────┘
-                           │
-               billingAccountName = ""
-               → project unlinked from billing
-               → billable services shut down
-```
-
----
+`BUDGET_AMOUNT` sets the amount for each project's monthly budget
+notification. Google Cloud budgets notify when a threshold is reached. The
+time depends on when billing data and the alert arrive.
 
 ## Files
 
 | File | Description |
-|------|-------------|
-| `main.py` | Cloud Function — handles both budget and monitoring alerts |
-| `requirements.txt` | Python dependencies |
-| `deploy.sh` | Full automated setup — idempotent, safe to re-run |
-
----
-
-## Comparison
-
-| Feature | This project | derailed-dash | dataslayermedia |
-|---------|:-----------:|:-------------:|:---------------:|
-| Spike detection (~5 min) | ✅ | ❌ | ❌ |
-| Budget backstop (~24h) | ✅ | ✅ | ✅ |
-| Multi-project | ✅ | ✅ | ❌ (hardcoded) |
-| Simulation / dry-run | ✅ | ✅ | ❌ |
-| Dedicated SA (least privilege) | ✅ | ✅ | ❌ |
-| Single-command deploy | ✅ | Partial | ❌ |
-| Per-project independent alerts | ✅ | ❌ | ❌ |
-
----
+|---|---|
+| [`main.py`](main.py) | Function entry point and both alert handlers |
+| [`requirements.txt`](requirements.txt) | Python dependencies |
+| [`deploy.sh`](deploy.sh) | Setup for APIs, IAM, Pub/Sub, the Python 3.11 runtime and alert policies |
 
 ## License
 
-MIT — use it, fork it, improve it.
+MIT.
